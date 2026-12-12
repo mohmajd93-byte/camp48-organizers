@@ -17,12 +17,13 @@ const ID=PG?'SERIAL PRIMARY KEY':'INTEGER PRIMARY KEY';
 async function init(){
  for(const t of [
  `CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY,v TEXT)`,
- `CREATE TABLE IF NOT EXISTS orgs(id ${ID},code TEXT UNIQUE,name TEXT,committee TEXT,nat_id TEXT,phone TEXT,role TEXT DEFAULT 'org',active INTEGER DEFAULT 1,salt TEXT,hash TEXT,photo_front TEXT,photo_back TEXT,front_file TEXT,back_file TEXT,created TEXT)`,
+ `CREATE TABLE IF NOT EXISTS orgs(id ${ID},code TEXT UNIQUE,name TEXT,committee TEXT,jrole TEXT,nat_id TEXT,phone TEXT,role TEXT DEFAULT 'org',active INTEGER DEFAULT 1,salt TEXT,hash TEXT,photo_front TEXT,photo_back TEXT,front_file TEXT,back_file TEXT,created TEXT)`,
  `CREATE TABLE IF NOT EXISTS camps(id ${ID},number TEXT,label TEXT,day TEXT,active INTEGER DEFAULT 1,created TEXT)`,
  `CREATE TABLE IF NOT EXISTS att(id ${ID},camp_id INTEGER,org_id INTEGER,camp_no TEXT,name TEXT,phone TEXT,branch TEXT,allowances TEXT,sig TEXT,created TEXT)`,
  `CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,org_id INTEGER,exp BIGINT)`,
  `CREATE TABLE IF NOT EXISTS fails(code TEXT,ts BIGINT)`,
  `CREATE TABLE IF NOT EXISTS outbox(id ${ID},kind TEXT,rid INTEGER)`]) await run(t);
+ try{await run('ALTER TABLE orgs ADD COLUMN jrole TEXT')}catch(e){}
 }
 const setting=async(k,d)=>{const r=await db.prepare('SELECT v FROM settings WHERE k=?').get(k);return r?r.v:d};
 const put=(k,v)=>db.prepare('INSERT INTO settings(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v').run(k,String(v));
@@ -84,8 +85,9 @@ async function drivePut(name,mime,b64){
 }
 
 // ---- helpers ----
-const pub=o=>({id:o.id,code:o.code,name:o.name,committee:o.committee,nat_id:o.nat_id,phone:o.phone,role:o.role,active:o.active,photo_front:o.photo_front,photo_back:o.photo_back,front_file:o.front_file,back_file:o.back_file});
-function send(res,code,obj,h={}){const b=JSON.stringify(obj);res.writeHead(code,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store',...h});res.end(b)}
+const pub=o=>({id:o.id,code:o.code,name:o.name,committee:o.committee,jrole:o.jrole,nat_id:o.nat_id,phone:o.phone,role:o.role,active:o.active,photo_front:o.photo_front,photo_back:o.photo_back,front_file:o.front_file,back_file:o.back_file});
+const SEC={'X-Content-Type-Options':'nosniff','Referrer-Policy':'same-origin','X-Frame-Options':'DENY','Permissions-Policy':'geolocation=(),microphone=()'};
+function send(res,code,obj,h={}){const b=JSON.stringify(obj);res.writeHead(code,{...SEC,'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store',...h});res.end(b)}
 function body(req,limit=14000000){return new Promise((ok,no)=>{let n=0,ch=[];req.on('data',d=>{n+=d.length;if(n>limit){no(new Error('الملف كبير'));req.destroy();return}ch.push(d)});req.on('end',()=>{try{ok(ch.length?JSON.parse(Buffer.concat(ch).toString('utf8')):{})}catch(e){no(new Error('طلب غير صالح'))}});req.on('error',no)})}
 function cookie(req,name){const h=req.headers.cookie||'';for(const p of h.split(';')){const [k,...v]=p.trim().split('=');if(k===name)return v.join('=')}return ''}
 async function me(req){
@@ -114,8 +116,9 @@ async function api(req,res,url){
   const recent=Number((await db.prepare('SELECT count(*) c FROM fails WHERE code=? AND ts>?').get(cd,Date.now()-300000)).c);
   if(recent>=8)return send(res,429,{error:'محاولات كثيرة. حاول بعد 5 دقائق'});
   const u=await db.prepare('SELECT * FROM orgs WHERE UPPER(code)=? AND active=1').get(cd);
-  let ok=false;
-  if(u){const pw=String(b.password||'');ok=u.hash?crypto.timingSafeEqual(Buffer.from(hash(pw,u.salt),'hex'),Buffer.from(u.hash,'hex')):true}
+  let ok=false,need=0;
+  if(u){const pw=String(b.password||'');if(u.hash&&!pw)need=1;else if(u.hash)ok=crypto.timingSafeEqual(Buffer.from(hash(pw,u.salt),'hex'),Buffer.from(u.hash,'hex'));else ok=true}
+  if(need)return send(res,401,{error:'الكود ده محتاج كلمة سر',need:1});
   if(!ok){await db.prepare('INSERT INTO fails VALUES(?,?)').run(cd,Date.now());return send(res,401,{error:'الكود غير صحيح'})}
   await db.prepare('DELETE FROM fails WHERE code=?').run(cd);
   const t=crypto.randomBytes(24).toString('hex');await db.prepare('INSERT INTO sessions VALUES(?,?,?)').run(t,u.id,Date.now()+30*864e5);
@@ -195,8 +198,8 @@ async function api(req,res,url){
   let code=String(b.code||'').trim().toUpperCase();if(code&&await db.prepare('SELECT 1 x FROM orgs WHERE code=?').get(code))return send(res,400,{error:'الكود مستخدم'});
   if(!code){for(let i=0;i<8;i++){const c=newCode();if(!await db.prepare('SELECT 1 x FROM orgs WHERE code=?').get(c)){code=c;break}}}
   const pw=String(b.password||'');const salt=pw?crypto.randomBytes(16).toString('hex'):null;
-  await db.prepare("INSERT INTO orgs(code,name,committee,nat_id,phone,salt,hash,created) VALUES(?,?,?,?,?,?,?,?)")
-   .run(code,name,String(b.committee||'').trim(),digits(b.nat_id),digits(b.phone),salt,pw?hash(pw,salt):null,now());
+  await db.prepare("INSERT INTO orgs(code,name,committee,jrole,nat_id,phone,salt,hash,created) VALUES(?,?,?,?,?,?,?,?,?)")
+   .run(code,name,String(b.committee||'').trim(),String(b.jrole||'').trim(),digits(b.nat_id),digits(b.phone),salt,pw?hash(pw,salt):null,now());
   const o=await db.prepare('SELECT * FROM orgs WHERE code=?').get(code);
   return send(res,200,{ok:1,org:pub(o)});
  }
@@ -217,7 +220,7 @@ async function api(req,res,url){
   const id=b.id|0;const o=await db.prepare('SELECT * FROM orgs WHERE id=?').get(id);if(!o)return send(res,404,{error:'مش موجود'});
   if(b.del){await db.prepare('DELETE FROM orgs WHERE id=?').run(id);return send(res,200,{ok:1,deleted:1})}
   const sets=[],vals=[];
-  for(const k of ['name','committee','nat_id','phone'])if(b[k]!==undefined){sets.push(k+'=?');vals.push(k==='nat_id'||k==='phone'?digits(b[k]):String(b[k]).trim())}
+  for(const k of ['name','committee','jrole','nat_id','phone'])if(b[k]!==undefined){sets.push(k+'=?');vals.push(k==='nat_id'||k==='phone'?digits(b[k]):String(b[k]).trim())}
   if(b.active!==undefined){sets.push('active=?');vals.push(b.active?1:0)}
   if(b.password){const salt=crypto.randomBytes(16).toString('hex');sets.push('salt=?','hash=?');vals.push(salt,hash(String(b.password),salt))}
   if(sets.length){vals.push(id);await db.prepare('UPDATE orgs SET '+sets.join(',')+' WHERE id=?').run(...vals)}
@@ -237,6 +240,12 @@ async function api(req,res,url){
   if(b.active!==undefined){sets.push('active=?');vals.push(b.active?1:0)}
   if(sets.length){vals.push(id);await db.prepare('UPDATE camps SET '+sets.join(',')+' WHERE id=?').run(...vals)}
   return send(res,200,{ok:1,camps:await db.prepare('SELECT * FROM camps ORDER BY id DESC').all()});
+ }
+ if(p==='/api/a/att/del'&&m==='POST'){
+  const id=b.id|0;const r=await db.prepare('SELECT * FROM att WHERE id=?').get(id);
+  if(!r)return send(res,404,{error:'مش موجود'});
+  await db.prepare('DELETE FROM att WHERE id=?').run(id);
+  return send(res,200,{ok:1});
  }
  if(p==='/api/a/att'&&m==='GET'){
   const camp=url.searchParams.get('camp');
@@ -275,11 +284,11 @@ const server=http.createServer(async(req,res)=>{
   const url=new URL(req.url,'http://x');
   if(url.pathname.startsWith('/api/'))return await api(req,res,url);
   if(url.pathname==='/'||url.pathname==='/index.html'){
-   const f=path.join(__dirname,'index.html');res.writeHead(200,{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-cache'});return res.end(fs.readFileSync(f));
+   const f=path.join(__dirname,'index.html');res.writeHead(200,{...SEC,'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-cache'});return res.end(fs.readFileSync(f));
   }
   if(url.pathname==='/health')return send(res,200,{ok:1,t:now()});
-  const st={'/logo.webp':['logo.webp','image/webp'],'/logo.png':['logo.png','image/png'],'/favicon.png':['favicon.png','image/png'],'/icon-180.png':['icon-180.png','image/png'],'/icon-512.png':['icon-512.png','image/png']}[url.pathname];
-  if(st){const fp=path.join(__dirname,st[0]);if(fs.existsSync(fp)){res.writeHead(200,{'Content-Type':st[1],'Cache-Control':'public,max-age=86400'});return res.end(fs.readFileSync(fp))}}
+  const st={'/logo.webp':['logo.webp','image/webp'],'/logo.png':['logo.png','image/png'],'/favicon.png':['favicon.png','image/png'],'/icon-180.png':['icon-180.png','image/png'],'/icon-192.png':['icon-192.png','image/png'],'/icon-512.png':['icon-512.png','image/png'],'/manifest.json':['manifest.json','application/manifest+json'],'/sw.js':['sw.js','application/javascript']}[url.pathname];
+  if(st){const fp=path.join(__dirname,st[0]);if(fs.existsSync(fp)){res.writeHead(200,{...SEC,'Content-Type':st[1],'Cache-Control':'public,max-age=86400'});return res.end(fs.readFileSync(fp))}}
   res.writeHead(404,{'Content-Type':'text/plain; charset=utf-8'});res.end('not found');
  }catch(e){console.error('req',e);try{send(res,500,{error:'خطأ في السيرفر'})}catch(_){}}
 });
